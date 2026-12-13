@@ -22,6 +22,13 @@ browser4-cli swarm close                  # release resources (or use close)
 
 Use **swarm** when you need parallel execution across multiple browser contexts for high throughput. Prefer **crawl** for simpler sequential multi-page workflows with built-in link discovery. Prefer **loop** for repeated monitoring at intervals.
 
+**Engine choice:** `lightpanda` and `moli` are Browser4's lightweight collection engines, intended
+for large-scale `crawl` / `swarm` data acquisition. No Chromium/V8 footprint, single-binary
+deployment and fast startup buy more pages per host and a lower cost per page; keep Chrome for
+compatibility checks or interactive work. For `moli`, scale out with one process per worker rather
+than more tabs on one process — see the concurrency note below. `lightpanda` declares no
+`maxConcurrentPages` ceiling.
+
 ## How It Works
 
 A swarm session manages multiple isolated browser contexts running in parallel. Each context has its own profile/cookie jar and can open tabs, load pages, and execute X-SQL queries independently. Jobs are enqueued and distributed across contexts automatically.
@@ -77,11 +84,12 @@ browser4-cli swarm create [--profile-mode SEQUENTIAL|TEMPORARY] [--max-open-tabs
 > (moli: 1) caps the session's `--max-open-tabs` / `--max-browser-contexts`, and the backend
 > logs a WARN naming the reduction (`maxOpenTabs 6 -> 1`). Pages on that engine are also
 > **serialized at the fetcher**, so a multi-page batch cannot land two pages on a single-tab
-> engine: a 2-page batch runs back-to-back (~30 s + ~30 s), not in parallel. moli answers a
-> heavy page with an empty 200 above one concurrent load, so asking for more is not a throughput
-> win (issue #664). `swarm create` prints the **effective** values it actually got —
-> `contexts=1, max-tabs=1` for a 6×2 request on moli — and adds an
-> `Effective concurrency: …` line explaining the clamp (`--json` carries
+> engine: a 2-page batch runs back-to-back (~30 s + ~30 s), not in parallel. This is not a
+> Browser4 misjudgement: Moli's team confirmed in issue #664 that one process handles one
+> active page, and that real parallelism requires one process per worker. The clamp plus the
+> fetcher gate already prevent the empty-200 pages seen in the original report. `swarm create`
+> prints the **effective** values it actually got — `contexts=1, max-tabs=1` for a 6×2 request
+> on moli — and adds an `Effective concurrency: …` line explaining the clamp (`--json` carries
 > `effective_max_open_tabs` / `effective_max_browser_contexts`). Plan batch timeouts for the
 > effective limit, not the requested one.
 
@@ -109,7 +117,7 @@ browser4-cli swarm submit <url> [--seed-file ./urls.txt] [--deadline ISO] [--exp
 | `--expires` | Cache expiration (e.g. `1d`, `1h`, `30m`) |
 | `--refresh` | Force fresh fetch, ignore cache |
 | `--parse` | Parse page immediately after fetching (required for later X-SQL queries) |
-| `--load-options` | Free-form LoadOptions appended verbatim: page-quality gates, cache freshness, retry control (e.g. `-requireNotBlank '#productTitle' -nMaxRetry 3`) |
+| `--load-options` | Free-form LoadOptions appended verbatim: page-quality gates, cache freshness, retry control (e.g. `-requireNotBlank "[id=productTitle]" -nMaxRetry 3`). A `#` is only safe in `swarm query` — see the note below |
 | `--batch-id` | Batch id stamped on every task of this submission. Generated when omitted; use your own to correlate with an external system |
 | `--wait` | Block until all submitted jobs reach a terminal state (polls every 2s, 5-minute window) |
 
@@ -179,11 +187,19 @@ afterwards — no need to remember individual task uuids.
 > default for JS-heavy product pages) and prefer many small batches over one
 > huge burst on a memory-constrained host.
 
-> **LoadOptions pitfall — `#` in a value:** the URL/args parser treats `#` as a
-> fragment delimiter, so `-requireNotBlank '#productTitle'` silently loses the
-> rest of the option string (the CLI prints a warning).  Use an attribute
-> selector — `-requireNotBlank "[id=productTitle]"` — or another gate
-> (`-requireSize`, `-requireImages`) instead.
+> **LoadOptions and `#` — the two modes differ.** They carry the options differently:
+>
+> * `swarm query` passes `--load-options` as a **structured field**, so a `#id`
+>   selector is a literal and works:
+>   `--load-options '-cbc "#show-reviews" -requireNotBlank "#reviewText"'`.
+> * `swarm submit` sends `<url> <options>` as **one payload string**, which the
+>   backend parses as a url: `#` starts the fragment there, so the option's value
+>   and every option after it would be dropped.  The CLI refuses such a payload
+>   (exit `2`) and the REST endpoint answers `400` instead of running the job
+>   without the gate.
+>
+> For `swarm submit`, use an attribute selector — `-requireNotBlank
+> "[id=productTitle]"` — or switch to `swarm query`.
 
 > **Note:** Prefer `swarm query` over `swarm submit --sql` for X-SQL extraction — it enforces `--sql` as required.
 
